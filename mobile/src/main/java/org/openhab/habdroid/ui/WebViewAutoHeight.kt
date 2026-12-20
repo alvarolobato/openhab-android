@@ -15,27 +15,36 @@ package org.openhab.habdroid.ui
 
 import android.net.Uri
 import android.util.Log
+import android.os.SystemClock
 import android.util.LruCache
 import android.webkit.WebView
-import androidx.core.net.toUri
 import androidx.webkit.JavaScriptReplyProxy
 import androidx.webkit.WebMessageCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import kotlin.math.abs
 import kotlin.math.ceil
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 /**
  * Pure logic of the opt-in automatic height for sitemap Webview widgets.
  *
  * A page opts in with `<meta name="openhab-webview-height" content="auto">`. The page script
- * (see [SCRIPT]) then reports its content height in CSS pixels; this class turns it into a
+ * (see [script]) then reports its content height in CSS pixels; this class turns it into a
  * view height while guarding against feedback loops.
+ *
+ * Loop guards: the height is capped, a growth only counts as a loop step when it follows our own
+ * resize closely ([CAUSAL_WINDOW_MS]), so pages that grow on their own (e.g. a log adding rows) do
+ * not trigger it, and repeated direction changes (oscillation) freeze it as well.
  */
-class WebViewAutoHeightPolicy(private val maxHeightPx: Int) {
+class WebViewAutoHeightPolicy(var maxHeightPx: Int) {
     private var lastHeightPx = 0
     private var lastGrowth = 0
     private var consecutiveSameGrowth = 0
+    private var lastAppliedAtMs = 0L
+    private var lastDirection = 0
+    private val flipTimesMs = ArrayDeque<Long>()
 
     var frozen = false
         private set
@@ -43,7 +52,7 @@ class WebViewAutoHeightPolicy(private val maxHeightPx: Int) {
     val hasHeight get() = lastHeightPx > 0
 
     /** Returns the new height in physical pixels, or null if nothing should change. */
-    fun onReportedHeight(cssPixels: Double, density: Float): Int? {
+    fun onReportedHeight(cssPixels: Double, density: Float, nowMs: Long): Int? {
         if (frozen || cssPixels.isNaN() || cssPixels <= 0 || density <= 0) {
             return null
         }
@@ -51,65 +60,115 @@ class WebViewAutoHeightPolicy(private val maxHeightPx: Int) {
         if (px == lastHeightPx) {
             return null
         }
-        val growth = px - lastHeightPx
-        if (lastHeightPx > 0 && growth > LOOP_TOLERANCE_PX) {
-            consecutiveSameGrowth = if (abs(growth - lastGrowth) <= LOOP_TOLERANCE_PX) consecutiveSameGrowth + 1 else 1
-            lastGrowth = growth
-            if (consecutiveSameGrowth >= MAX_SAME_GROWTH_STEPS) {
-                frozen = true
-                Log.w(TAG, "Height grows by $growth px on every adjustment, freezing at $lastHeightPx px")
-                return null
-            }
-        } else {
-            consecutiveSameGrowth = 0
-            lastGrowth = 0
+        val delta = px - lastHeightPx
+        if (lastHeightPx > 0 && (checkGrowthLoop(delta, nowMs) || checkOscillation(delta, nowMs))) {
+            frozen = true
+            Log.w(TAG, "Height is not settling (last change $delta px), freezing at $lastHeightPx px")
+            return null
         }
         lastHeightPx = px
+        lastAppliedAtMs = nowMs
         return px
+    }
+
+    private fun checkGrowthLoop(delta: Int, nowMs: Long): Boolean {
+        val causal = lastAppliedAtMs > 0 && nowMs - lastAppliedAtMs <= CAUSAL_WINDOW_MS
+        if (delta > LOOP_TOLERANCE_PX && causal) {
+            consecutiveSameGrowth = if (abs(delta - lastGrowth) <= LOOP_TOLERANCE_PX) consecutiveSameGrowth + 1 else 1
+            lastGrowth = delta
+            return consecutiveSameGrowth >= MAX_SAME_GROWTH_STEPS
+        }
+        consecutiveSameGrowth = 0
+        lastGrowth = 0
+        return false
+    }
+
+    private fun checkOscillation(delta: Int, nowMs: Long): Boolean {
+        if (abs(delta) <= LOOP_TOLERANCE_PX) {
+            return false
+        }
+        val direction = if (delta > 0) 1 else -1
+        if (lastDirection != 0 && direction != lastDirection) {
+            flipTimesMs.addLast(nowMs)
+        }
+        lastDirection = direction
+        while (flipTimesMs.isNotEmpty() && nowMs - flipTimesMs.first() > OSCILLATION_WINDOW_MS) {
+            flipTimesMs.removeFirst()
+        }
+        return flipTimesMs.size >= MAX_DIRECTION_FLIPS
     }
 
     fun reset() {
         lastHeightPx = 0
         lastGrowth = 0
         consecutiveSameGrowth = 0
+        lastAppliedAtMs = 0
+        lastDirection = 0
+        flipTimesMs.clear()
         frozen = false
     }
+
+    enum class LoadAction { EMPTY_THEN_LOAD, RELOAD, LOAD }
 
     companion object {
         private val TAG = WebViewAutoHeightPolicy::class.java.simpleName
         const val LOOP_TOLERANCE_PX = 2
         const val MAX_SAME_GROWTH_STEPS = 5
+        const val CAUSAL_WINDOW_MS = 300L
+        const val OSCILLATION_WINDOW_MS = 2000L
+        const val MAX_DIRECTION_FLIPS = 4
         const val MAX_SCREENS = 4
 
-        /** Reloading via the empty page is only needed (to avoid showing stale content) for another URL. */
-        fun needsEmptyPageBeforeLoad(currentUrl: String?, newUrl: String?) = currentUrl != newUrl
-
-        /** Origin rule (scheme://host[:port]) for the message listener, or null if the URL has none. */
-        fun originOf(url: String): String? {
-            val uri = url.toUri()
-            val scheme = uri.scheme
-            val host = uri.host
-            if (scheme == null || host == null) {
-                return null
-            }
-            return if (uri.port >= 0) "$scheme://$host:${uri.port}" else "$scheme://$host"
+        /**
+         * How to (re)load the widget URL. Via the empty page only if the widget URL changed (avoids
+         * showing stale content). For the same URL, a plain reload of what is shown avoids flicker; loading
+         * an identical URL again would be a same-document navigation (e.g. with a #fragment) that does not
+         * reload. If the user navigated inside the frame, load the widget URL directly.
+         */
+        fun decideLoad(previousWidgetUrl: String?, newUrl: String?, currentWebViewUrl: String?) = when {
+            previousWidgetUrl != newUrl -> LoadAction.EMPTY_THEN_LOAD
+            currentWebViewUrl == newUrl -> LoadAction.RELOAD
+            else -> LoadAction.LOAD
         }
 
-        fun parseHeight(message: String?) = message?.trim()?.toDoubleOrNull()
+        /**
+         * Origin rule (scheme://host[:port], IPv6 hosts in brackets) for the message listener, or null.
+         */
+        fun originOf(url: String): String? {
+            val httpUrl = url.toHttpUrlOrNull() ?: return null
+            val host = if (httpUrl.host.contains(':')) "[${httpUrl.host}]" else httpUrl.host
+            val port = if (httpUrl.port != HttpUrl.defaultPort(httpUrl.scheme)) ":${httpUrl.port}" else ""
+            return "${httpUrl.scheme}://$host$port"
+        }
+
+        /** Parses a "<generation>:<height>" message, returning the height only for the expected generation. */
+        fun parseHeight(message: String?, generation: Int): Double? {
+            val parts = message?.trim()?.split(':') ?: return null
+            if (parts.size != 2 || parts[0].toIntOrNull() != generation) {
+                return null
+            }
+            return parts[1].toDoubleOrNull()
+        }
 
         /**
-         * Page side. Does nothing without the meta tag. Measures
-         * `documentElement.getBoundingClientRect().height` (unlike `scrollHeight`, which never
-         * drops below the viewport height, this can shrink again) with a 100 ms debounce, and
-         * acknowledges the mode to the page via attribute and event.
+         * Page side, tagged with the navigation [generation] so late messages of a previous page are dropped.
+         * Does nothing without the meta tag or when the bridge object is missing (e.g. after a redirect to
+         * another origin), so the page is never acknowledged without a listener. Measures
+         * `documentElement.getBoundingClientRect().height` (unlike `scrollHeight`, which never drops below the
+         * viewport height, this can shrink again) with a 100 ms debounce, and acknowledges the mode to the page
+         * via attribute and event.
+         *
+         * Caveats for pages: with `html{height:100%}` the measure equals the frame, so the page must drop that
+         * when it receives the acknowledgement; `position:absolute/fixed` content is not counted.
          */
-        const val SCRIPT = "(function(){" +
+        fun script(generation: Int) = "(function(){" +
+            "if(typeof openhabWebviewHeight==='undefined'){return;}" +
             "var m=document.querySelector('meta[name=\"openhab-webview-height\"]');" +
             "if(!m||m.content!=='auto'||window.__openhabAutoHeight){return;}" +
             "window.__openhabAutoHeight=true;" +
             "var t=null,last=-1;" +
             "function send(){t=null;var h=Math.ceil(document.documentElement.getBoundingClientRect().height);" +
-            "if(h!==last){last=h;openhabWebviewHeight.postMessage(String(h));}}" +
+            "if(h!==last){last=h;openhabWebviewHeight.postMessage('$generation:'+h);}}" +
             "function sched(){if(t===null){t=setTimeout(send,100);}}" +
             "new ResizeObserver(sched).observe(document.documentElement);" +
             "document.documentElement.setAttribute('data-openhab-webview-height','auto');" +
@@ -134,55 +193,82 @@ object WebViewHeightCache {
 
 /**
  * Connects a [WebView] in a widget row with [WebViewAutoHeightPolicy]. Without the meta tag nothing
- * is installed in the page and the row keeps its sitemap height.
+ * is acknowledged in the page and the row keeps the height the caller set (the sitemap height).
+ * The caller applies the default height itself before [prepareFor].
  */
-class WebViewAutoHeightController(private val webView: WebView, private val onDefaultHeight: () -> Unit) {
-    private val policy = WebViewAutoHeightPolicy(
-        WebViewAutoHeightPolicy.MAX_SCREENS * webView.resources.displayMetrics.heightPixels
-    )
+class WebViewAutoHeightController(private val webView: WebView) {
+    private val policy = WebViewAutoHeightPolicy(maxHeight())
     private var listenerOrigin: String? = null
     private var url: String? = null
+    private var generation = 0
+    private var cachedApplied = false
+    private var pageReported = false
 
-    /** True once the page has reported a height, i.e. the row height is controlled by the page. */
-    val isActive get() = policy.hasHeight
+    /** True while the row height is controlled by the page (or a remembered page height). */
+    val isActive get() = policy.hasHeight || cachedApplied
 
     val isSupported get() = WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
 
-    /** Call before every navigation to [newUrl]. */
+    private fun maxHeight() = WebViewAutoHeightPolicy.MAX_SCREENS * webView.resources.displayMetrics.heightPixels
+
+    /** Forget everything about the current page, e.g. when the holder is recycled. */
+    fun reset() {
+        policy.reset()
+        url = null
+        cachedApplied = false
+        pageReported = false
+        generation++
+    }
+
+    /** Call before every navigation (also a reload) to [newUrl]. */
     fun prepareFor(newUrl: String?, origin: String?) {
+        generation++
+        pageReported = false
+        policy.maxHeightPx = maxHeight()
         if (newUrl != url) {
             policy.reset()
-            onDefaultHeight()
+            cachedApplied = false
             url = newUrl
             val cached = newUrl?.let { WebViewHeightCache.get(it) }
             if (cached != null) {
-                applyHeight(cached * webView.resources.displayMetrics.density)
+                applyHeight((cached * webView.resources.displayMetrics.density).toInt())
+                cachedApplied = true
             }
         }
-        if (!isSupported) {
-            return
+        if (isSupported && origin != listenerOrigin) {
+            updateListener(origin)
         }
-        if (origin != listenerOrigin) {
+    }
+
+    private fun updateListener(origin: String?) {
+        try {
             if (listenerOrigin != null) {
                 WebViewCompat.removeWebMessageListener(webView, WebViewAutoHeightPolicy.JS_OBJECT_NAME)
-                listenerOrigin = null
             }
-            if (origin != null) {
-                WebViewCompat.addWebMessageListener(
-                    webView,
-                    WebViewAutoHeightPolicy.JS_OBJECT_NAME,
-                    setOf(origin),
-                    ::onMessage
-                )
-                listenerOrigin = origin
-            }
+        } catch (e: IllegalArgumentException) {
+            Log.w(TAG, "Could not remove message listener", e)
+        }
+        listenerOrigin = null
+        if (origin == null) {
+            return
+        }
+        try {
+            WebViewCompat.addWebMessageListener(
+                webView,
+                WebViewAutoHeightPolicy.JS_OBJECT_NAME,
+                setOf(origin),
+                ::onMessage,
+            )
+            listenerOrigin = origin
+        } catch (e: IllegalArgumentException) {
+            Log.w(TAG, "Could not add message listener for origin $origin", e)
         }
     }
 
     /** Call from onPageFinished of the real page. */
     fun onPageFinished() {
         if (isSupported && listenerOrigin != null) {
-            webView.evaluateJavascript(WebViewAutoHeightPolicy.SCRIPT, null)
+            webView.evaluateJavascript(WebViewAutoHeightPolicy.script(generation), null)
         }
     }
 
@@ -192,25 +278,29 @@ class WebViewAutoHeightController(private val webView: WebView, private val onDe
         message: WebMessageCompat,
         origin: Uri,
         isMainFrame: Boolean,
-        proxy: JavaScriptReplyProxy
+        proxy: JavaScriptReplyProxy,
     ) {
         if (!isMainFrame) {
             return
         }
-        val css = WebViewAutoHeightPolicy.parseHeight(message.data) ?: return
+        val css = WebViewAutoHeightPolicy.parseHeight(message.data, generation) ?: return
         val density = webView.resources.displayMetrics.density
-        val px = policy.onReportedHeight(css, density) ?: return
+        val px = policy.onReportedHeight(css, density, SystemClock.uptimeMillis()) ?: return
+        pageReported = true
+        cachedApplied = false
         url?.let { WebViewHeightCache.put(it, css) }
-        applyHeight(px.toFloat())
+        applyHeight(px)
     }
 
-    private fun applyHeight(px: Float) {
+    private fun applyHeight(px: Int) {
         val lp = webView.layoutParams ?: return
-        val height = px.toInt()
-        if (lp.height != height) {
-            lp.height = height
+        if (lp.height != px) {
+            lp.height = px
             webView.layoutParams = lp
         }
     }
-}
 
+    companion object {
+        private val TAG = WebViewAutoHeightController::class.java.simpleName
+    }
+}

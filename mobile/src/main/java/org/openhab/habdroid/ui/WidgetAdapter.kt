@@ -1841,14 +1841,13 @@ class WidgetAdapter(
             }
         }
 
-        private val autoHeight = WebViewAutoHeightController(binding.webview) {
-            boundWidget?.let { binding.webview.adjustForWidgetHeight(it, 0) }
-        }
+        private val autoHeight = WebViewAutoHeightController(binding.webview)
         private var loadedUrl: String? = null
 
         override fun onRecycled() {
             super.onRecycled()
             loadedUrl = null
+            autoHeight.reset()
         }
 
         @SuppressLint("SetJavaScriptEnabled")
@@ -1861,15 +1860,18 @@ class WidgetAdapter(
                     adjustForWidgetHeight(widget, 0)
                 }
                 autoHeight.prepareFor(url, url?.let { WebViewAutoHeightPolicy.originOf(it) })
-                // Only go through the empty page for another URL; reloading the same one
-                // directly avoids the flicker (and keeps the measured height).
-                if (WebViewAutoHeightPolicy.needsEmptyPageBeforeLoad(loadedUrl, url)) {
+                val action = WebViewAutoHeightPolicy.decideLoad(loadedUrl, url, this.url)
+                if (action == WebViewAutoHeightPolicy.LoadAction.EMPTY_THEN_LOAD) {
                     loadUrl(ConnectionWebViewClient.EMPTY_PAGE)
                 }
 
                 if (url != null) {
-                    setUpForConnection(connection) { autoHeight.onPageFinished() }
-                    loadUrl(url)
+                    setUpForConnection(connection, autoHeight::onPageFinished)
+                    if (action == WebViewAutoHeightPolicy.LoadAction.RELOAD) {
+                        reload()
+                    } else {
+                        loadUrl(url)
+                    }
                 }
                 loadedUrl = url
             }

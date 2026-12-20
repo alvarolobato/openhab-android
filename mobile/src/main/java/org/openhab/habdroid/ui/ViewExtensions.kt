@@ -43,10 +43,7 @@ fun SwipeRefreshLayout.applyColors() {
     setColorSchemeColors(*colors)
 }
 
-fun WebView.setUpForConnection(
-    connection: Connection,
-    onRealPageFinished: (() -> Unit)? = null
-) {
+fun WebView.setUpForConnection(connection: Connection, onRealPageFinished: (() -> Unit)? = null) {
     with(settings) {
         domStorageEnabled = true
         @SuppressLint("SetJavaScriptEnabled")
