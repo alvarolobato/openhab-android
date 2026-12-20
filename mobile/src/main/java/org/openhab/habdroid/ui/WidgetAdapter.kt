@@ -1841,7 +1841,9 @@ class WidgetAdapter(
             }
         }
 
-        private val autoHeight = WebViewAutoHeightController(binding.webview)
+        private val autoHeight = WebViewAutoHeightController(binding.webview) {
+            boundWidget?.let { binding.webview.adjustForWidgetHeight(it, 0) }
+        }
         private var loadedUrl: String? = null
 
         override fun onRecycled() {

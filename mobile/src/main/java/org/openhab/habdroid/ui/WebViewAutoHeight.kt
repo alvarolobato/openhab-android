@@ -150,9 +150,13 @@ class WebViewAutoHeightPolicy(var maxHeightPx: Int) {
             return parts[1].toDoubleOrNull()
         }
 
+        /** True for the "<generation>:none" message of a document without the meta tag. */
+        fun isNoAutoMessage(message: String?, generation: Int) = message?.trim() == "$generation:none"
+
         /**
          * Page side, tagged with the navigation [generation] so late messages of a previous page are dropped.
-         * Does nothing without the meta tag or when the bridge object is missing (e.g. after a redirect to
+         * Without the meta tag it only reports `none` so the container restores the sitemap height.
+         * Does nothing when the bridge object is missing (e.g. after a redirect to
          * another origin), so the page is never acknowledged without a listener. Measures
          * `documentElement.getBoundingClientRect().height` (unlike `scrollHeight`, which never drops below the
          * viewport height, this can shrink again) with a 100 ms debounce, and acknowledges the mode to the page
@@ -164,7 +168,8 @@ class WebViewAutoHeightPolicy(var maxHeightPx: Int) {
         fun script(generation: Int) = "(function(){" +
             "if(typeof openhabWebviewHeight==='undefined'){return;}" +
             "var m=document.querySelector('meta[name=\"openhab-webview-height\"]');" +
-            "if(!m||m.content!=='auto'||window.__openhabAutoHeight){return;}" +
+            "if(window.__openhabAutoHeight){return;}" +
+            "if(!m||m.content!=='auto'){openhabWebviewHeight.postMessage('$generation:none');return;}" +
             "window.__openhabAutoHeight=true;" +
             "var t=null,last=-1;" +
             "function send(){t=null;var h=Math.ceil(document.documentElement.getBoundingClientRect().height);" +
@@ -186,6 +191,10 @@ object WebViewHeightCache {
 
     fun get(url: String): Int? = cache.get(url)
 
+    fun remove(url: String) {
+        cache.remove(url)
+    }
+
     fun put(url: String, cssPixels: Double) {
         cache.put(url, ceil(cssPixels).toInt())
     }
@@ -196,16 +205,15 @@ object WebViewHeightCache {
  * is acknowledged in the page and the row keeps the height the caller set (the sitemap height).
  * The caller applies the default height itself before [prepareFor].
  */
-class WebViewAutoHeightController(private val webView: WebView) {
+class WebViewAutoHeightController(private val webView: WebView, private val onNoAutoHeight: () -> Unit) {
     private val policy = WebViewAutoHeightPolicy(maxHeight())
     private var listenerOrigin: String? = null
     private var url: String? = null
     private var generation = 0
-    private var cachedApplied = false
-    private var pageReported = false
+    private var heightControlled = false
 
     /** True while the row height is controlled by the page (or a remembered page height). */
-    val isActive get() = policy.hasHeight || cachedApplied
+    val isActive get() = heightControlled
 
     val isSupported get() = WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
 
@@ -215,24 +223,22 @@ class WebViewAutoHeightController(private val webView: WebView) {
     fun reset() {
         policy.reset()
         url = null
-        cachedApplied = false
-        pageReported = false
+        heightControlled = false
         generation++
     }
 
     /** Call before every navigation (also a reload) to [newUrl]. */
     fun prepareFor(newUrl: String?, origin: String?) {
         generation++
-        pageReported = false
         policy.maxHeightPx = maxHeight()
         if (newUrl != url) {
             policy.reset()
-            cachedApplied = false
+            heightControlled = false
             url = newUrl
             val cached = newUrl?.let { WebViewHeightCache.get(it) }
             if (cached != null) {
                 applyHeight((cached * webView.resources.displayMetrics.density).toInt())
-                cachedApplied = true
+                heightControlled = true
             }
         }
         if (isSupported && origin != listenerOrigin) {
@@ -268,6 +274,10 @@ class WebViewAutoHeightController(private val webView: WebView) {
     /** Call from onPageFinished of the real page. */
     fun onPageFinished() {
         if (isSupported && listenerOrigin != null) {
+            // A new document (also an in-frame navigation): start from a clean policy, keep the frame height
+            // until the page reports; a page without the meta tag restores the sitemap height.
+            generation++
+            policy.reset()
             webView.evaluateJavascript(WebViewAutoHeightPolicy.script(generation), null)
         }
     }
@@ -283,11 +293,16 @@ class WebViewAutoHeightController(private val webView: WebView) {
         if (!isMainFrame) {
             return
         }
+        if (WebViewAutoHeightPolicy.isNoAutoMessage(message.data, generation)) {
+            heightControlled = false
+            url?.let { WebViewHeightCache.remove(it) }
+            onNoAutoHeight()
+            return
+        }
         val css = WebViewAutoHeightPolicy.parseHeight(message.data, generation) ?: return
         val density = webView.resources.displayMetrics.density
         val px = policy.onReportedHeight(css, density, SystemClock.uptimeMillis()) ?: return
-        pageReported = true
-        cachedApplied = false
+        heightControlled = true
         url?.let { WebViewHeightCache.put(it, css) }
         applyHeight(px)
     }

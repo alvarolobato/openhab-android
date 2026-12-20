@@ -167,4 +167,14 @@ class WebViewAutoHeightPolicyTest {
         assertTrue(script.indexOf("typeof openhabWebviewHeight") < script.indexOf("data-openhab-webview-height"))
         assertTrue(script.contains("postMessage('7:'"))
     }
+
+    @Test
+    fun noMetaMessageAndScript() {
+        assertTrue(WebViewAutoHeightPolicy.isNoAutoMessage(" 4:none ", 4))
+        assertFalse(WebViewAutoHeightPolicy.isNoAutoMessage("3:none", 4))
+        assertNull(WebViewAutoHeightPolicy.parseHeight("4:none", 4))
+        val script = WebViewAutoHeightPolicy.script(4)
+        assertTrue(script.contains("postMessage('4:none')"))
+        assertTrue(script.indexOf("4:none") < script.indexOf("data-openhab-webview-height"))
+    }
 }
