@@ -1861,7 +1861,8 @@ class WidgetAdapter(
                 if (url != loadedUrl || !autoHeight.isActive) {
                     adjustForWidgetHeight(widget, 0)
                 }
-                autoHeight.prepareFor(url, url?.let { WebViewAutoHeightPolicy.originOf(it) })
+                val reservePx = widget.height * resources.getDimensionPixelSize(R.dimen.row_height)
+                autoHeight.prepareFor(url, url?.let { WebViewAutoHeightPolicy.originOf(it) }, reservePx)
                 val action = WebViewAutoHeightPolicy.decideLoad(loadedUrl, url, this.url)
                 if (action == WebViewAutoHeightPolicy.LoadAction.EMPTY_THEN_LOAD) {
                     loadUrl(ConnectionWebViewClient.EMPTY_PAGE)

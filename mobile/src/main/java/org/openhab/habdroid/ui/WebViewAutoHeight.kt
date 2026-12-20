@@ -120,6 +120,14 @@ class WebViewAutoHeightPolicy(var maxHeightPx: Int) {
         const val MAX_SCREENS = 4
 
         /**
+         * Height cap: four screens of the long side (orientation independent), but never less than the
+         * sitemap reserve height, so legitimately long pages are not cut (there is no inner scrolling).
+         * The real loop protection is the causal growth counter and the oscillation check.
+         */
+        fun maxHeightFor(widthPx: Int, heightPx: Int, reservePx: Int) =
+            maxOf(MAX_SCREENS * maxOf(widthPx, heightPx), reservePx)
+
+        /**
          * How to (re)load the widget URL. Via the empty page only if the widget URL changed (avoids
          * showing stale content). For the same URL, a plain reload of what is shown avoids flicker; loading
          * an identical URL again would be a same-document navigation (e.g. with a #fragment) that does not
@@ -217,7 +225,9 @@ class WebViewAutoHeightController(private val webView: WebView, private val onNo
 
     val isSupported get() = WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
 
-    private fun maxHeight() = WebViewAutoHeightPolicy.MAX_SCREENS * webView.resources.displayMetrics.heightPixels
+    private fun maxHeight(reservePx: Int = 0) = webView.resources.displayMetrics.let {
+        WebViewAutoHeightPolicy.maxHeightFor(it.widthPixels, it.heightPixels, reservePx)
+    }
 
     /** Forget everything about the current page, e.g. when the holder is recycled. */
     fun reset() {
@@ -227,10 +237,10 @@ class WebViewAutoHeightController(private val webView: WebView, private val onNo
         generation++
     }
 
-    /** Call before every navigation (also a reload) to [newUrl]. */
-    fun prepareFor(newUrl: String?, origin: String?) {
+    /** Call before every navigation to [newUrl]; [reserveHeightPx] is the sitemap height (0 if none). */
+    fun prepareFor(newUrl: String?, origin: String?, reserveHeightPx: Int) {
         generation++
-        policy.maxHeightPx = maxHeight()
+        policy.maxHeightPx = maxHeight(reserveHeightPx)
         if (newUrl != url) {
             policy.reset()
             heightControlled = false

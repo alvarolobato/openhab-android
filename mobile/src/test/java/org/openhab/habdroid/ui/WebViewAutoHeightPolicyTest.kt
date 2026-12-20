@@ -177,4 +177,17 @@ class WebViewAutoHeightPolicyTest {
         assertTrue(script.contains("postMessage('4:none')"))
         assertTrue(script.indexOf("4:none") < script.indexOf("data-openhab-webview-height"))
     }
+
+    @Test
+    fun capUsesLongSideAndSitemapReserve() {
+        // No reserve: four screens of the long side, in either orientation
+        assertEquals(4 * 2400, WebViewAutoHeightPolicy.maxHeightFor(1080, 2400, 0))
+        assertEquals(4 * 2400, WebViewAutoHeightPolicy.maxHeightFor(2400, 1080, 0))
+        // A big reserve wins, so a long page is not cut
+        val reserve = 230 * 56
+        val cap = WebViewAutoHeightPolicy.maxHeightFor(1080, 2400, reserve)
+        assertEquals(reserve, cap)
+        val policy = WebViewAutoHeightPolicy(cap)
+        assertEquals(7000, policy.onReportedHeight(7000.0, 1f, 1000))
+    }
 }
